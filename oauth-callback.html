@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D-nide sign-in</title>
+</head>
+<body style="font-family:system-ui,sans-serif;padding:24px">
+<p id="m">Finishing sign-in…</p>
+<script>
+// Google and Dropbox send the sign-in result here. Pass it to the D-nide page that opened
+// this window (same site only) and close. Nothing is stored on this page.
+(function () {
+  var q = new URLSearchParams(location.search), h = new URLSearchParams(location.hash.slice(1)), out = {};
+  [q, h].forEach(function (p) { p.forEach(function (v, k) { out[k] = v; }); });
+  history.replaceState(null, '', location.pathname);
+  var msg = { dnideOAuth: out };
+  try { var bc = new BroadcastChannel('dnide-oauth'); bc.postMessage(msg); bc.close(); } catch (e) {}
+  try { if (window.opener && !window.opener.closed) window.opener.postMessage(msg, location.origin); } catch (e) {}
+  setTimeout(function () {
+    window.close();
+    document.getElementById('m').textContent = 'Sign-in finished. You can close this tab and go back to D-nide.';
+  }, 150);
+})();
+</script>
+</body>
+</html>

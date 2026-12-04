@@ -6,6 +6,8 @@
 <title>D-nide Vault</title>
 <script src="./support.js"></script>
 <script src="./vendor/argon2.umd.min.js"></script>
+<script src="./cloud-config.js"></script>
+<script src="./cloud.js"></script>
 </head>
 <body>
 <x-dc>
@@ -613,7 +615,7 @@ class Component extends DCLogic {
     query: '', catId: null, itemId: null, fromSearch: false, revealed: {}, toast: '', items: ITEMS,
     addType: null, addVals: {}, addExtras: [], newField: null, restore: null, edit: null, confirmDelete: false, dark: false,
     gen: { mode: 'Password', lens: { Password: 20, Passphrase: 5, PIN: 6 }, upper: true, nums: true, syms: true, clear: false, caps: true, addNum: true }, genValue: '',
-    drive: { on: true, busy: false, last: null }, dropbox: { on: false, busy: false, last: null },
+    drive: { on: false, busy: false, last: null, email: '' }, dropbox: { on: false, busy: false, last: null, email: '' },
     pct: null, schedule: 'Daily', wifiOnly: true,
     catOrder: DEFAULT_ORDER, reordering: false, moved: null,
   };
@@ -643,7 +645,7 @@ class Component extends DCLogic {
     this.tick = setInterval(() => {
       if (this.unlocked() && !this.isPicking() && Date.now() - this.last > this.state.autoLock * 1000) this.lock('D-nide locked itself after a period without activity.');
     }, 1000);
-    this.setState({ genValue: this.make(this.state.gen), catOrder: this.loadOrder() });
+    this.setState({ genValue: this.make(this.state.gen), catOrder: this.loadOrder(), ...this.cloudState() });
     try { navigator.storage && navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch (e) {}
     VaultStore.get().then(env => {
       if (env && VaultCrypto.valid(env)) { this.env = env; this.setState({ loaded: true, hasVault: true, items: [], screen: 'unlock', lockMsg: 'Enter your master password to open the vault.' }); }
@@ -752,7 +754,18 @@ class Component extends DCLogic {
   async runRestore() {
     const s = this.state, r = s.restore;
     if (!r.pw) return this.setState({ restore: { ...r, err: 'Enter the master password.' } });
-    const env = r.src === 'file' ? r.env : s.snapshots && s.snapshots[r.src];
+    let env = r.env;
+    if (r.src !== 'file') {
+      const C = DnideCloud[r.src];
+      this.startPick();
+      const ready = C.ready(); // may open a sign-in window, so start inside the tap
+      this.setState({ restore: { ...r, pct: 20, err: '' } });
+      try { await ready; env = await C.download(); }
+      catch (e) { this.cloudDone(); return this.state.restore && this.setState({ restore: { ...r, pct: null, err: DnideCloud.friendly(e, C.name) } }); }
+      this.cloudDone();
+      if (!this.state.restore) return;
+      if (!VaultCrypto.valid(env)) return this.setState({ restore: { ...r, pct: null, err: 'No D-nide backup was found in ' + C.name + ' yet.' } });
+    }
     if (!env) return this.setState({ restore: { ...r, err: 'That backup is no longer available.' } });
     this.setState({ restore: { ...r, pct: 60, err: '' } });
     try {
@@ -819,25 +832,56 @@ class Component extends DCLogic {
   }
   seg(opts, cur, set) { return opts.map(([v, label]) => ({ label: label || v, pick: () => set(v), bg: v === cur ? ACC : 'transparent', fg: v === cur ? 'var(--color-bg)' : 'var(--color-text)' })); }
   sw(on) { return { on, track: on ? ACC : OFF, knob: on ? '23px' : '3px' }; }
+  // Connected accounts are remembered on this device; only the account email and last backup time are shown.
+  cloudState() {
+    const o = {};
+    ['drive', 'dropbox'].forEach(k => { const st = window.DnideCloud && DnideCloud[k].status(); o[k] = st ? { on: true, busy: false, email: st.email, last: DnideCloud.when(st.last) } : { on: false, busy: false, last: null, email: '' }; });
+    return o;
+  }
+  cloudDone() { this.pickUntil = 0; this.last = Date.now(); }
   connect(k) {
-    const d = this.state[k];
-    if (d.on) { this.setState({ [k]: { on: false, busy: false, last: null } }); return; }
+    const d = this.state[k], C = DnideCloud[k];
+    if (d.busy) return;
+    if (d.on) {
+      C.disconnect();
+      this.setState({ [k]: { on: false, busy: false, last: null, email: '' } });
+      return this.toast(C.name + ' disconnected. Backups already saved there are not deleted.');
+    }
+    if (!C.configured()) return this.toast(C.name + " sign-in isn't set up yet. Add its ID to cloud-config.js.");
+    // The sign-in window can hide this page on a phone; don't lock the vault while it's open.
+    this.startPick();
+    const signIn = C.connect(); // must start inside the tap so the sign-in window isn't blocked
     this.setState({ [k]: { ...d, busy: true } });
-    setTimeout(() => this.setState({ [k]: { on: true, busy: false, last: null } }), 1000);
+    signIn.then(st => {
+      this.cloudDone();
+      this.setState({ [k]: { on: true, busy: false, email: st.email, last: DnideCloud.when(st.last) } });
+      this.toast('Connected to ' + C.name + ' as ' + st.email + '.');
+    }, e => {
+      this.cloudDone();
+      this.setState({ [k]: { ...this.state[k], busy: false } });
+      this.toast(DnideCloud.friendly(e, C.name));
+    });
   }
   async backupNow() {
     if (!this.key) return this.toast('Create your vault first.');
-    this.setState({ pct: 0 });
-    let env; try { env = await this.sealNow(); } catch (e) { this.setState({ pct: null }); return this.toast("Couldn't encrypt the backup."); }
-    clearInterval(this.bk);
-    this.bk = setInterval(() => {
-      const p = this.state.pct + 3;
-      if (p < 100) return this.setState({ pct: p });
-      clearInterval(this.bk);
-      const t = 'today, ' + new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-      this.setState(s => ({ pct: null, drive: s.drive.on ? { ...s.drive, last: t } : s.drive, dropbox: s.dropbox.on ? { ...s.dropbox, last: t } : s.dropbox, snapshots: { ...(s.snapshots || {}), ...(s.drive.on ? { drive: env } : {}), ...(s.dropbox.on ? { dropbox: env } : {}) } }));
-      this.toast('Encrypted backup saved.');
-    }, 80);
+    const ks = ['drive', 'dropbox'].filter(k => this.state[k].on);
+    if (!ks.length) return;
+    this.startPick();
+    const ready = ks.map(k => DnideCloud[k].ready().then(() => null, e => e)); // may open a sign-in window, so start inside the tap
+    this.setState({ pct: 15 });
+    let env; try { env = await this.sealNow(); } catch (e) { this.cloudDone(); this.setState({ pct: null }); return this.toast("Couldn't encrypt the backup."); }
+    this.setState({ pct: 40 });
+    const errs = await Promise.all(ready);
+    this.cloudDone();
+    this.setState({ pct: 70 });
+    const res = await Promise.all(ks.map((k, i) => errs[i] ? { k, err: errs[i] } : DnideCloud[k].upload(env).then(() => ({ k }), err => ({ k, err }))));
+    const iso = new Date().toISOString(), ok = res.filter(r => !r.err), bad = res.filter(r => r.err);
+    ok.forEach(r => DnideCloud[r.k].setLast(iso));
+    const upd = { pct: null };
+    ok.forEach(r => { upd[r.k] = { ...this.state[r.k], last: DnideCloud.when(iso) }; });
+    this.setState(upd);
+    if (!bad.length) this.toast('Encrypted backup saved to ' + ok.map(r => DnideCloud[r.k].name).join(' and ') + '.');
+    else this.toast((ok.length ? 'Saved to ' + ok.map(r => DnideCloud[r.k].name).join(' and ') + '. ' : '') + DnideCloud.friendly(bad[0].err, DnideCloud[bad[0].k].name));
   }
   renderVals() {
     const s = this.state, scr = this.scr(), P = this.props;
@@ -866,7 +910,7 @@ class Component extends DCLogic {
     }) : [];
     const nf = s.newField, upItem = fn => this.setState({ items: s.items.map(i => i.id === s.itemId ? fn(i) : i), newField: null });
     const xs = s.addExtras, setX = (i, patch) => this.setState({ addExtras: xs.map((x, j) => j === i ? { ...x, ...patch } : x) });
-    const rsrc = [['drive', 'Google Drive'], ['dropbox', 'Dropbox']].filter(([k]) => s[k].on && s.snapshots && s.snapshots[k]);
+    const rsrc = [['drive', 'Google Drive'], ['dropbox', 'Dropbox']].filter(([k]) => s[k].on);
     const R = s.restore;
     const E = s.edit, setE = (i, patch) => this.setState({ edit: { ...E, fields: E.fields.map((x, j) => j === i ? { ...x, ...patch } : x) } });
     // category
@@ -884,7 +928,7 @@ class Component extends DCLogic {
     const genToggles = g.mode === 'Password' ? [tg('Capital letters', 'upper'), tg('Numbers', 'nums'), tg('Symbols', 'syms'), tg('Avoid look‑alikes (l, 1, O, 0)', 'clear')] : g.mode === 'Passphrase' ? [tg('Capitalise words', 'caps'), tg('Add a number', 'addNum')] : [];
     // backup
     const anyDest = s.drive.on || s.dropbox.on;
-    const dest = (k, name, icon) => { const d = s[k]; return { name, icon, busy: d.busy, btn: d.busy ? 'Connecting…' : d.on ? 'Disconnect' : 'Connect', btnClass: d.on ? 'btn-ghost' : 'btn-secondary', act: () => this.connect(k), status: d.busy ? 'Waiting for sign‑in' : d.on ? 'dana.okafor@example.com · ' + (d.last ? 'Last backup ' + d.last : 'No backup yet') : 'Not connected' }; };
+    const dest = (k, name, icon) => { const d = s[k]; return { name, icon, busy: d.busy, btn: d.busy ? 'Connecting…' : d.on ? 'Disconnect' : 'Connect', btnClass: d.on ? 'btn-ghost' : 'btn-secondary', act: () => this.connect(k), status: d.busy ? 'Waiting for sign‑in' : d.on ? d.email + ' · ' + (d.last ? 'Last backup ' + d.last : 'No backup yet') : 'Not connected' }; };
     const lastB = [s.drive, s.dropbox].filter(d => d.on && d.last).map(d => d.last)[0];
     const catList = this.displayOrder();
     const tabId = scr === 'cat' ? 'home' : scr;
@@ -956,7 +1000,7 @@ class Component extends DCLogic {
       openRestore: () => this.setState({ restore: { src: rsrc[0][0], srcName: rsrc[0][1], pw: '', err: '', pct: null } }),
       closeRestore: () => this.setState({ restore: null }),
       restoreOpen: !!R, restoreForm: !!R && R.pct === null, restoreRunning: !!R && R.pct !== null,
-      restoreSources: R && R.src === 'file' ? [{ name: 'Backup file', when: R.srcName, on: true, pick: () => {} }] : rsrc.map(([k, name]) => ({ name, when: 'Backed up ' + s[k].last, on: !!R && R.src === k, pick: () => this.setState({ restore: { ...R, src: k, srcName: name } }) })),
+      restoreSources: R && R.src === 'file' ? [{ name: 'Backup file', when: R.srcName, on: true, pick: () => {} }] : rsrc.map(([k, name]) => ({ name, when: s[k].last ? 'Backed up ' + s[k].last : 'Latest backup in ' + name, on: !!R && R.src === k, pick: () => this.setState({ restore: { ...R, src: k, srcName: name } }) })),
       restorePw: R ? R.pw : '', restoreErr: R ? R.err : '', setRestorePw: e => this.setState({ restore: { ...R, pw: e.target.value, err: '' } }),
       runRestore: () => this.runRestore(),
       restorePct: ((R && R.pct) || 0) + '%', restorePhase: 'Decrypting on this phone',
